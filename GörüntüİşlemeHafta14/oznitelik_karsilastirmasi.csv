@@ -1,0 +1,5 @@
+oznitelik,boyut,test_dogrulugu
+yalniz renk,128,0.55102
+yalniz LBP,59,0.761905
+yalniz HOG,1764,0.904762
+hepsi birlikte,1951,0.870748
