@@ -1,6 +1,6 @@
 ﻿// ============================================================================
 //  Goruntu Isleme - Caltech-101 Siniflandirma Odevi
-//  ADIM 3: kendi kNN <-> cv::ml::KNearest (Adim 1 ve 2 dahildir)
+//  ADIM 4: cv::ml::SVM (dogrusal, RBF) ve cv::ml::RTrees (Adim 1, 2 ve 3 dahildir)
 //
 //  ADIM 1 - Veri kumesi secimi ve %70 / %30 ayirma
 //
@@ -18,6 +18,10 @@
 //  ADIM 3 - Kendi en yakin komsu (kNN) siniflandiricimiz: gecen haftaki yakinlik olcutleri (Oklid ve diger 5 olcut)
 //           ayni egitim/test verisiyle cv::ml::KNearest (k = 1, 3, 5) ile dogruluk, sure ve tahmin uyumu karsilastirilir
 //           NOT: cv::ml modulu gerekir -> OpenCV 4.x (OpenCV 5.0 derlemelerinde ml yok)
+//
+//  ADIM 4 - cv::ml::SVM (C_SVC, dogrusal ve RBF cekirdek; C ve gamma trainAuto ile egitim kumesi uzerinde secilir)
+//           ve cv::ml::RTrees (300 agac) egitilir, model_*.xml dosyalarina KAYDEDILIR, dosyadan YUKLENIR
+//           ve test kumesi yuklenen modellerle siniflandirilir
 //
 //  Veri: 101_ObjectCategories klasoru proje klasorune acilmis olmalidir.
 // ============================================================================
@@ -72,6 +76,7 @@ static const int     MAKS_RESIM = 100;          // sinif basina en fazla resim
 static const double  EGITIM_ORANI = 0.70;       // %70 egitim, %30 test
 static const unsigned SEED = 42;                // rastgelelik tohumu (sabit)
 static const int     ROI_BOYUT = 128;           // 128x128 ROI
+static const int     CV_KAT = 5;                // SVM trainAuto icin egitim kumesi uzerinde capraz dogrulama kat sayisi
 using Ozellik = std::vector<float>;
 static const std::string VERI_KOKU_ELLE = "";   // bos: otomatik bulunur. Gerekirse tam yol yazin
 
@@ -484,6 +489,77 @@ static void matrisi_dogrula(const std::string& ad, const Veri& v)
     }
 }
 
+// ============================================================================
+//  MADDE 4 - cv::ml modelleri
+// ============================================================================
+enum class ModelTuru { SVMDogrusal, SVMRBF, RTrees };
+static const char* model_adi(ModelTuru m)
+{
+    switch (m) { case ModelTuru::SVMDogrusal: return "SVM dogrusal"; case ModelTuru::SVMRBF: return "SVM RBF"; default: return "RTrees"; }
+}
+static const char* model_dosyasi(ModelTuru m)
+{
+    switch (m) { case ModelTuru::SVMDogrusal: return "model_svm_dogrusal"; case ModelTuru::SVMRBF: return "model_svm_rbf"; default: return "model_rtrees"; }
+}
+
+static Ptr<ml::StatModel> model_egit(ModelTuru tur, const Mat& X, const Mat& y, int svmKat, std::string* bilgi = nullptr)
+{
+    setRNGSeed(static_cast<int>(SEED));
+    Ptr<ml::TrainData> veri = ml::TrainData::create(X, ml::ROW_SAMPLE, y);
+    if (tur == ModelTuru::RTrees) {
+        Ptr<ml::RTrees> rt = ml::RTrees::create();
+        rt->setMaxDepth(25);
+        rt->setMinSampleCount(2);
+        rt->setRegressionAccuracy(0.f);
+        rt->setUseSurrogates(false);
+        rt->setMaxCategories(SINIF_SAYISI + 1);
+        rt->setCalculateVarImportance(false);
+        rt->setActiveVarCount(0);                                         // 0 -> sqrt(boyut)
+        rt->setTermCriteria(TermCriteria(TermCriteria::MAX_ITER, 300, 0)); // 300 agac
+        rt->train(veri);
+        if (bilgi) *bilgi = "300 agac, maksDerinlik=25";
+        return rt;
+    }
+    Ptr<ml::SVM> svm = ml::SVM::create();
+    svm->setType(ml::SVM::C_SVC);
+    svm->setKernel(tur == ModelTuru::SVMDogrusal ? ml::SVM::LINEAR : ml::SVM::RBF);
+    svm->setTermCriteria(TermCriteria(TermCriteria::MAX_ITER + TermCriteria::EPS, 2000, 1e-6));
+    svm->trainAuto(veri, svmKat);                                         // C (ve RBF icin gamma) egitim kumesi uzerinde capraz dogrulamayla secilir
+    if (bilgi) *bilgi = "trainAuto(" + std::to_string(svmKat) + " kat): C=" + f2(svm->getC(), 4) +
+                        (tur == ModelTuru::SVMRBF ? ", gamma=" + f2(svm->getGamma(), 5) : "");
+    return svm;
+}
+static std::vector<int> model_tahmin(const Ptr<ml::StatModel>& m, const Mat& X)
+{
+    Mat out;
+    m->predict(X, out);
+    Mat o32; out.convertTo(o32, CV_32S);
+    std::vector<int> t;
+    for (int i = 0; i < o32.rows; ++i) t.push_back(o32.at<int>(i, 0));
+    return t;
+}
+
+// Egit -> dosyaya kaydet -> dosyadan yukle -> testte yuklenen modeli kullan
+static Sonuc egit_kaydet_yukle_test(ModelTuru tur, const std::string& dosyaEki, const Mat& Xtr, const Mat& ytr, const Mat& Xte, const Mat& yte,
+                                    std::string* bilgi = nullptr)
+{
+    const std::string dosya = std::string(model_dosyasi(tur)) + dosyaEki + ".xml";
+    auto t0 = std::chrono::steady_clock::now();
+    Ptr<ml::StatModel> m = model_egit(tur, Xtr, ytr, CV_KAT, bilgi);
+    double egitMs = ms_gecen(t0);
+    m->save(dosya);
+    Ptr<ml::StatModel> yuklenen;
+    if (tur == ModelTuru::RTrees) yuklenen = ml::RTrees::load(dosya);
+    else                          yuklenen = ml::SVM::load(dosya);
+    if (yuklenen.empty()) throw std::runtime_error("Model dosyadan yuklenemedi: " + dosya);
+    t0 = std::chrono::steady_clock::now();
+    std::vector<int> t = model_tahmin(yuklenen, Xte);
+    double tahMs = ms_gecen(t0);
+    Sonuc s = sonuc_hesapla(std::string(model_adi(tur)) + (dosyaEki.empty() ? "" : " " + dosyaEki), t, yte);
+    s.egitimMs = egitMs; s.tahminMs = tahMs;
+    return s;
+}
+
 int main()
 {
 #ifdef _WIN32
@@ -547,6 +623,21 @@ int main()
             for (int k : ks) std::cout << std::setw(10) << f2(sonuc_hesapla("", kendi.tahmin(te.X, k, o), te.y).dogruluk, 4);
             std::cout << "\n";
         }
+
+        baslik("ADIM 4: cv::ml::SVM (dogrusal, RBF; trainAuto) ve cv::ml::RTrees - dosyaya kaydet, yukleyip test et");
+        const ModelTuru modeller[3] = { ModelTuru::SVMDogrusal, ModelTuru::SVMRBF, ModelTuru::RTrees };
+        std::cout << "Egitim: " << tr.X.rows << " resim, test: " << te.X.rows << " resim (test kumesi egitimde ve trainAuto'da kullanilmaz)\n\n";
+        std::vector<Sonuc> mlSonuclari;
+        for (ModelTuru m : modeller) {
+            std::string bilgi;
+            Sonuc s = egit_kaydet_yukle_test(m, "", tr.X, tr.y, te.X, te.y, &bilgi);
+            std::cout << std::left << std::setw(14) << model_adi(m) << " " << bilgi << "\n   egitim " << f2(s.egitimMs / 1000.0, 1) << " sn, kaydedilen dosya: "
+                      << model_dosyasi(m) << ".xml, dosyadan yuklenip test edildi; test dogrulugu = " << f2(s.dogruluk, 4) << "\n";
+            mlSonuclari.push_back(s);
+        }
+        std::cout << "\nOzet (test kumesi, " << te.X.rows << " resim):\n" << std::left << std::setw(16) << "Model" << std::setw(16) << "Test dogrulugu" << std::setw(21) << "Egitim suresi (sn)" << "Tahmin suresi (ms)\n";
+        for (const Sonuc& s : mlSonuclari)
+            std::cout << std::left << std::setw(16) << s.ad << std::setw(16) << f2(s.dogruluk, 4) << std::setw(21) << f2(s.egitimMs / 1000.0, 1) << f2(s.tahminMs, 1) << "\n";
     }
     catch (const std::exception& e) {
         std::cerr << "HATA: " << e.what() << "\n";
