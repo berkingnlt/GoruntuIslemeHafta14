@@ -1,6 +1,6 @@
 ﻿// ============================================================================
 //  Goruntu Isleme - Caltech-101 Siniflandirma Odevi
-//  ADIM 2: 128x128 ROI'den ozellik cikarimi ve ozellik matrisi (Adim 1 dahildir)
+//  ADIM 3: kendi kNN <-> cv::ml::KNearest (Adim 1 ve 2 dahildir)
 //
 //  ADIM 1 - Veri kumesi secimi ve %70 / %30 ayirma
 //
@@ -15,6 +15,10 @@
 //           her grup ayri ayri normalize edilip uc uca eklenir (toplam 1951 boyut)
 //           egitim ve test icin CV_32F ozellik matrisi (n x 1951) ve CV_32S etiket vektoru (n x 1)
 //
+//  ADIM 3 - Kendi en yakin komsu (kNN) siniflandiricimiz: gecen haftaki yakinlik olcutleri (Oklid ve diger 5 olcut)
+//           ayni egitim/test verisiyle cv::ml::KNearest (k = 1, 3, 5) ile dogruluk, sure ve tahmin uyumu karsilastirilir
+//           NOT: cv::ml modulu gerekir -> OpenCV 4.x (OpenCV 5.0 derlemelerinde ml yok)
+//
 //  Veri: 101_ObjectCategories klasoru proje klasorune acilmis olmalidir.
 // ============================================================================
 
@@ -23,13 +27,23 @@
 #include <windows.h>
 #endif
 
+#if defined(__has_include)
+#if !__has_include(<opencv2/ml.hpp>)
+#error "Bu OpenCV surumunde cv::ml modulu yok. OpenCV 4.x (ornegin 4.6) kullanin."
+#endif
+#endif
+
 #include <opencv2/opencv.hpp>
+#include <opencv2/ml.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
+#include <sstream>
+#include <utility>
 #include <random>
 #include <chrono>
 #include <set>
@@ -52,7 +66,7 @@ using namespace cv;
 // ----------------------------------------------------------------------------
 //  Ayarlar
 // ----------------------------------------------------------------------------
-static const char* SINIFLAR[5] = { "airplanes", "Motorbikes", "watch", "bonsai", "butterfly" };
+static const char*   SINIFLAR[5] = { "airplanes", "Motorbikes", "watch", "bonsai", "butterfly" };
 static const int     SINIF_SAYISI = 5;
 static const int     MAKS_RESIM = 100;          // sinif basina en fazla resim
 static const double  EGITIM_ORANI = 0.70;       // %70 egitim, %30 test
@@ -61,10 +75,19 @@ static const int     ROI_BOYUT = 128;           // 128x128 ROI
 using Ozellik = std::vector<float>;
 static const std::string VERI_KOKU_ELLE = "";   // bos: otomatik bulunur. Gerekirse tam yol yazin
 
+static std::string f2(double v, int hane = 4)
+{
+    std::ostringstream o; o << std::fixed << std::setprecision(hane) << v; return o.str();
+}
+static double ms_gecen(const std::chrono::steady_clock::time_point& t0)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 static void baslik(const std::string& s)
 {
     std::cout << "\n==============================================================\n" << s
-        << "\n==============================================================\n";
+              << "\n==============================================================\n";
 }
 
 // ============================================================================
@@ -112,7 +135,7 @@ static Bolunme veriyi_ayir(const std::string& kok)
     Bolunme b;
     std::mt19937 rng(SEED);
     std::cout << std::left << std::setw(12) << "Sinif" << std::setw(12) << "Klasorde" << std::setw(10) << "Alinan"
-        << std::setw(10) << "Egitim" << "Test\n";
+              << std::setw(10) << "Egitim" << "Test\n";
     int topA = 0, topE = 0, topT = 0;
     for (int c = 0; c < SINIF_SAYISI; ++c) {
         std::vector<std::string> dosyalar = guvenli_glob(kok + "/" + SINIFLAR[c] + "/*.jpg");
@@ -125,11 +148,11 @@ static Bolunme veriyi_ayir(const std::string& kok)
         for (int i = 0; i < n; ++i)                                // ilk nEgitim resim egitim, kalani test
             (i < nEgitim ? b.egitim : b.test).push_back({ dosyalar[static_cast<size_t>(i)], c });
         std::cout << std::left << std::setw(12) << SINIFLAR[c] << std::setw(12) << toplam << std::setw(10) << n
-            << std::setw(10) << nEgitim << (n - nEgitim) << "\n";
+                  << std::setw(10) << nEgitim << (n - nEgitim) << "\n";
         topA += n; topE += nEgitim; topT += n - nEgitim;
     }
     std::cout << std::left << std::setw(12) << "TOPLAM" << std::setw(12) << "" << std::setw(10) << topA
-        << std::setw(10) << topE << topT << "\n";
+              << std::setw(10) << topE << topT << "\n";
 
     std::ofstream csv("bolunme.csv");
     if (!csv) throw std::runtime_error("bolunme.csv yazilamadi");
@@ -159,7 +182,7 @@ static void bolunmeyi_dogrula(const Bolunme& b)
         for (const Ornek& o : b.egitim) if (o.etiket == c) ++e;
         for (const Ornek& o : b.test) if (o.etiket == c) ++t;
         std::cout << "  " << std::left << std::setw(12) << SINIFLAR[c] << e << " / " << t
-            << "  (egitim orani " << std::fixed << std::setprecision(2) << (e + t > 0 ? 100.0 * e / (e + t) : 0.0) << "%)\n";
+                  << "  (egitim orani " << std::fixed << std::setprecision(2) << (e + t > 0 ? 100.0 * e / (e + t) : 0.0) << "%)\n";
     }
 }
 
@@ -320,11 +343,124 @@ static Veri matris_olustur(const std::vector<Ornek>& ornekler)
 }
 
 
+// ============================================================================
+//  MADDE 3 - Yakinlik (uzaklik) olcutleri
+// ============================================================================
+// ---- Yakinlik (uzaklik) olcutleri: gecen hafta yazdigimiz 6 olcut (0 = ayni, buyudukce uzak) ----
+enum class Olcut { Oklid, Manhattan, Kosinus, KiKare, Kesisim, Bhattacharyya };
+static const Olcut TUM_OLCUTLER[6] = { Olcut::Oklid, Olcut::Manhattan, Olcut::Kosinus, Olcut::KiKare, Olcut::Kesisim, Olcut::Bhattacharyya };
+static const char* olcut_adi(Olcut o)
+{
+    switch (o) {
+    case Olcut::Oklid:     return "Oklid (L2)";
+    case Olcut::Manhattan: return "Manhattan (L1)";
+    case Olcut::Kosinus:   return "Kosinus";
+    case Olcut::KiKare:    return "Ki-kare";
+    case Olcut::Kesisim:   return "Hist. kesisimi";
+    default:               return "Bhattacharyya";
+    }
+}
+static double mesafe(const float* a, const float* b, int n, Olcut olcut)
+{
+    switch (olcut) {
+    case Olcut::Oklid: {
+        double s = 0;
+        for (int i = 0; i < n; ++i) { double d = static_cast<double>(a[i]) - b[i]; s += d * d; }
+        return std::sqrt(s);
+    }
+    case Olcut::Manhattan: {
+        double s = 0;
+        for (int i = 0; i < n; ++i) s += std::fabs(static_cast<double>(a[i]) - b[i]);
+        return s;
+    }
+    case Olcut::Kosinus: {
+        double ab = 0, aa = 0, bb = 0;
+        for (int i = 0; i < n; ++i) { ab += static_cast<double>(a[i]) * b[i]; aa += static_cast<double>(a[i]) * a[i]; bb += static_cast<double>(b[i]) * b[i]; }
+        if (aa <= 0 || bb <= 0) return 1.0;
+        return std::max(0.0, 1.0 - ab / std::sqrt(aa * bb));
+    }
+    case Olcut::KiKare: {
+        double s = 0;
+        for (int i = 0; i < n; ++i) {
+            double t = static_cast<double>(a[i]) + b[i];
+            if (t > 1e-12) { double d = static_cast<double>(a[i]) - b[i]; s += d * d / t; }
+        }
+        return 0.5 * s;
+    }
+    case Olcut::Kesisim: {
+        double mn = 0, sa = 0, sb = 0;
+        for (int i = 0; i < n; ++i) { mn += std::min(a[i], b[i]); sa += a[i]; sb += b[i]; }
+        double payda = std::min(sa, sb);
+        return payda > 0 ? 1.0 - mn / payda : 1.0;
+    }
+    default: {
+        double bc = 0, sa = 0, sb = 0;
+        for (int i = 0; i < n; ++i) { bc += std::sqrt(static_cast<double>(a[i]) * b[i]); sa += a[i]; sb += b[i]; }
+        if (sa <= 0 || sb <= 0) return 1.0;
+        return std::sqrt(std::max(0.0, 1.0 - bc / std::sqrt(sa * sb)));
+    }
+    }
+}
+
+// ============================================================================
+//  MADDE 3 - Kendi en yakin komsu siniflandiricimiz (uzaklik olcutleri yukarida)
+// ============================================================================
+class KendiKNN {
+public:
+    void egit(const Mat& X, const Mat& y) { X_ = X.clone(); y_ = y.clone(); }
+    // x: tek ornek (satir), k komsu, olcut: yakinlik olcutu
+    int tahmin(const float* x, int k, Olcut olcut) const
+    {
+        const int n = X_.rows, d = X_.cols;
+        std::vector<std::pair<double, int>> uz(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) uz[static_cast<size_t>(i)] = { mesafe(x, X_.ptr<float>(i), d, olcut), y_.at<int>(i, 0) };
+        const size_t kk = static_cast<size_t>(std::min(k, n));
+        std::partial_sort(uz.begin(), uz.begin() + static_cast<long>(kk), uz.end());   // (uzaklik, etiket) ciftleri siralanir
+        std::map<int, std::pair<int, double>> oy;                                      // etiket -> (oy sayisi, uzaklik toplami)
+        for (size_t i = 0; i < kk; ++i) { oy[uz[i].second].first++; oy[uz[i].second].second += uz[i].first; }
+        int en = -1, enOy = -1; double enUz = 0;
+        for (const auto& p : oy)                                                       // cogunluk oyu; esitlikte uzaklik toplami kucuk olan
+            if (p.second.first > enOy || (p.second.first == enOy && p.second.second < enUz)) { en = p.first; enOy = p.second.first; enUz = p.second.second; }
+        return en;
+    }
+    std::vector<int> tahmin(const Mat& Xte, int k, Olcut olcut) const
+    {
+        std::vector<int> t;
+        for (int i = 0; i < Xte.rows; ++i) t.push_back(tahmin(Xte.ptr<float>(i), k, olcut));
+        return t;
+    }
+private:
+    Mat X_, y_;
+};
+
+// ============================================================================
+//  Degerlendirme: dogruluk + karisiklik matrisi
+// ============================================================================
+struct Sonuc {
+    std::string ad;
+    std::vector<int> tahmin;
+    double dogruluk = 0;
+    Mat karisiklik;            // satir: gercek sinif, sutun: tahmin
+    double egitimMs = 0, tahminMs = 0;
+};
+static Sonuc sonuc_hesapla(const std::string& ad, const std::vector<int>& tahmin, const Mat& yTest)
+{
+    Sonuc s; s.ad = ad; s.tahmin = tahmin;
+    s.karisiklik = Mat::zeros(SINIF_SAYISI, SINIF_SAYISI, CV_32S);
+    int dogru = 0;
+    for (int i = 0; i < yTest.rows; ++i) {
+        int g = yTest.at<int>(i, 0), t = tahmin[static_cast<size_t>(i)];
+        s.karisiklik.at<int>(g, t)++;
+        if (g == t) ++dogru;
+    }
+    s.dogruluk = static_cast<double>(dogru) / yTest.rows;
+    return s;
+}
 // Matris kontrolleri: tip, boyut, NaN/Inf, grup normlari
 static void matrisi_dogrula(const std::string& ad, const Veri& v)
 {
     std::cout << ad << ": X " << v.X.rows << "x" << v.X.cols << " tip " << (v.X.type() == CV_32F ? "CV_32F" : "BASKA")
-        << ", y " << v.y.rows << "x" << v.y.cols << " tip " << (v.y.type() == CV_32S ? "CV_32S" : "BASKA") << "\n";
+              << ", y " << v.y.rows << "x" << v.y.cols << " tip " << (v.y.type() == CV_32S ? "CV_32S" : "BASKA") << "\n";
     bool gecerli = true;
     double enKucukNorm = 1e9, enBuyukNorm = 0;
     for (int i = 0; i < v.X.rows; ++i) {
@@ -339,7 +475,7 @@ static void matrisi_dogrula(const std::string& ad, const Veri& v)
         }
     }
     std::cout << "  NaN/Inf yok: " << (gecerli ? "evet" : "HAYIR")
-        << " | grup L2 normu en kucuk/en buyuk: " << std::fixed << std::setprecision(4) << enKucukNorm << " / " << enBuyukNorm << "\n";
+              << " | grup L2 normu en kucuk/en buyuk: " << std::fixed << std::setprecision(4) << enKucukNorm << " / " << enBuyukNorm << "\n";
     std::cout << "  Sinif basina ornek sayisi: ";
     for (int c = 0; c < SINIF_SAYISI; ++c) {
         int n = 0;
@@ -369,13 +505,48 @@ int main()
         Veri tr = matris_olustur(bol.egitim);
         Veri te = matris_olustur(bol.test);
         std::cout << "Ozellik cikarma suresi: " << std::fixed << std::setprecision(1)
-            << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " sn\n";
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " sn\n";
         matrisi_dogrula("Egitim", tr);
         matrisi_dogrula("Test  ", te);
         std::cout << "Sutun duzeni: [0," << D_RENK << ") renk, [" << D_RENK << "," << D_RENK + D_LBP << ") LBP, ["
-            << D_RENK + D_LBP << "," << D_TOPLAM << ") HOG; her grup birim L2 normlu\n";
+                  << D_RENK + D_LBP << "," << D_TOPLAM << ") HOG; her grup birim L2 normlu\n";
         std::cout << "Ilk egitim resminin ozellik vektoru (ilk 8 deger): ";
         for (int j = 0; j < 8; ++j) std::cout << std::setprecision(4) << tr.X.at<float>(0, j) << (j < 7 ? " " : "\n");
+
+        baslik("ADIM 3: Kendi en yakin komsu siniflandiricimiz (Oklid) <-> cv::ml::KNearest");
+        KendiKNN kendi; kendi.egit(tr.X, tr.y);
+        const int ks[3] = { 1, 3, 5 };
+        std::cout << std::left << std::setw(22) << "Yontem" << std::setw(10) << "Dogruluk" << std::setw(16) << "Sure (ms)" << "Kendi <-> OpenCV ayni tahmin\n";
+        for (int k : ks) {
+            auto a = std::chrono::steady_clock::now();
+            std::vector<int> tk = kendi.tahmin(te.X, k, Olcut::Oklid);
+            double msK = ms_gecen(a);
+            Ptr<ml::KNearest> knn = ml::KNearest::create();
+            knn->setAlgorithmType(ml::KNearest::BRUTE_FORCE);
+            knn->setIsClassifier(true);
+            knn->setDefaultK(k);
+            knn->train(tr.X, ml::ROW_SAMPLE, tr.y);
+            a = std::chrono::steady_clock::now();
+            Mat out; knn->findNearest(te.X, k, out);
+            double msC = ms_gecen(a);
+            std::vector<int> tc;
+            for (int i = 0; i < out.rows; ++i) tc.push_back(cvRound(out.at<float>(i, 0)));
+            int ayni = 0;
+            for (size_t i = 0; i < tk.size(); ++i) if (tk[i] == tc[i]) ++ayni;
+            Sonuc sk = sonuc_hesapla("Kendi kNN k=" + std::to_string(k), tk, te.y);
+            Sonuc sc = sonuc_hesapla("cv KNearest k=" + std::to_string(k), tc, te.y);
+            std::cout << std::left << std::setw(22) << sk.ad << std::setw(10) << f2(sk.dogruluk, 4) << std::setw(16) << f2(msK, 1) << "\n";
+            std::cout << std::left << std::setw(22) << sc.ad << std::setw(10) << f2(sc.dogruluk, 4) << std::setw(16) << f2(msC, 1)
+                      << ayni << " / " << tk.size() << " test resminde ayni tahmin\n";
+        }
+        std::cout << "\nEk: kendi kNN ile farkli yakinlik olcutleri (test dogrulugu):\n" << std::left << std::setw(18) << "Olcut";
+        for (int k : ks) std::cout << std::setw(10) << ("k=" + std::to_string(k));
+        std::cout << "\n";
+        for (Olcut o : TUM_OLCUTLER) {
+            std::cout << std::left << std::setw(18) << olcut_adi(o);
+            for (int k : ks) std::cout << std::setw(10) << f2(sonuc_hesapla("", kendi.tahmin(te.X, k, o), te.y).dogruluk, 4);
+            std::cout << "\n";
+        }
     }
     catch (const std::exception& e) {
         std::cerr << "HATA: " << e.what() << "\n";
