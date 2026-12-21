@@ -1,6 +1,8 @@
 ﻿// ============================================================================
 //  Goruntu Isleme - Caltech-101 Siniflandirma Odevi
-//  ADIM 1: Veri kumesi secimi ve %70 / %30 ayirma
+//  ADIM 2: 128x128 ROI'den ozellik cikarimi ve ozellik matrisi (Adim 1 dahildir)
+//
+//  ADIM 1 - Veri kumesi secimi ve %70 / %30 ayirma
 //
 //  - Siniflar: airplanes, Motorbikes, watch, bonsai, butterfly
 //  - Her siniftan en fazla 100 resim alinir
@@ -8,6 +10,10 @@
 //  - Rastgelelik tohumu sabittir (SEED = 42), ayni veriyle her calistirmada ayni ayrim cikar
 //  - Test resimleri egitimde, ozellik olceklemede ve model secimde KULLANILMAZ
 //  - Ayrim bolunme.csv dosyasina yazilir
+//
+//  ADIM 2 - Her resim icin 128x128 ROI; renk histogrami (HSV 8x4x4 = 128) + LBP (uniform, 59) + HOG (1764)
+//           her grup ayri ayri normalize edilip uc uca eklenir (toplam 1951 boyut)
+//           egitim ve test icin CV_32F ozellik matrisi (n x 1951) ve CV_32S etiket vektoru (n x 1)
 //
 //  Veri: 101_ObjectCategories klasoru proje klasorune acilmis olmalidir.
 // ============================================================================
@@ -25,6 +31,7 @@
 #include <iomanip>
 #include <iostream>
 #include <random>
+#include <chrono>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -45,17 +52,19 @@ using namespace cv;
 // ----------------------------------------------------------------------------
 //  Ayarlar
 // ----------------------------------------------------------------------------
-static const char*   SINIFLAR[5] = { "airplanes", "Motorbikes", "watch", "bonsai", "butterfly" };
+static const char* SINIFLAR[5] = { "airplanes", "Motorbikes", "watch", "bonsai", "butterfly" };
 static const int     SINIF_SAYISI = 5;
 static const int     MAKS_RESIM = 100;          // sinif basina en fazla resim
 static const double  EGITIM_ORANI = 0.70;       // %70 egitim, %30 test
 static const unsigned SEED = 42;                // rastgelelik tohumu (sabit)
+static const int     ROI_BOYUT = 128;           // 128x128 ROI
+using Ozellik = std::vector<float>;
 static const std::string VERI_KOKU_ELLE = "";   // bos: otomatik bulunur. Gerekirse tam yol yazin
 
 static void baslik(const std::string& s)
 {
     std::cout << "\n==============================================================\n" << s
-              << "\n==============================================================\n";
+        << "\n==============================================================\n";
 }
 
 // ============================================================================
@@ -103,7 +112,7 @@ static Bolunme veriyi_ayir(const std::string& kok)
     Bolunme b;
     std::mt19937 rng(SEED);
     std::cout << std::left << std::setw(12) << "Sinif" << std::setw(12) << "Klasorde" << std::setw(10) << "Alinan"
-              << std::setw(10) << "Egitim" << "Test\n";
+        << std::setw(10) << "Egitim" << "Test\n";
     int topA = 0, topE = 0, topT = 0;
     for (int c = 0; c < SINIF_SAYISI; ++c) {
         std::vector<std::string> dosyalar = guvenli_glob(kok + "/" + SINIFLAR[c] + "/*.jpg");
@@ -116,11 +125,11 @@ static Bolunme veriyi_ayir(const std::string& kok)
         for (int i = 0; i < n; ++i)                                // ilk nEgitim resim egitim, kalani test
             (i < nEgitim ? b.egitim : b.test).push_back({ dosyalar[static_cast<size_t>(i)], c });
         std::cout << std::left << std::setw(12) << SINIFLAR[c] << std::setw(12) << toplam << std::setw(10) << n
-                  << std::setw(10) << nEgitim << (n - nEgitim) << "\n";
+            << std::setw(10) << nEgitim << (n - nEgitim) << "\n";
         topA += n; topE += nEgitim; topT += n - nEgitim;
     }
     std::cout << std::left << std::setw(12) << "TOPLAM" << std::setw(12) << "" << std::setw(10) << topA
-              << std::setw(10) << topE << topT << "\n";
+        << std::setw(10) << topE << topT << "\n";
 
     std::ofstream csv("bolunme.csv");
     if (!csv) throw std::runtime_error("bolunme.csv yazilamadi");
@@ -150,7 +159,192 @@ static void bolunmeyi_dogrula(const Bolunme& b)
         for (const Ornek& o : b.egitim) if (o.etiket == c) ++e;
         for (const Ornek& o : b.test) if (o.etiket == c) ++t;
         std::cout << "  " << std::left << std::setw(12) << SINIFLAR[c] << e << " / " << t
-                  << "  (egitim orani " << std::fixed << std::setprecision(2) << (e + t > 0 ? 100.0 * e / (e + t) : 0.0) << "%)\n";
+            << "  (egitim orani " << std::fixed << std::setprecision(2) << (e + t > 0 ? 100.0 * e / (e + t) : 0.0) << "%)\n";
+    }
+}
+
+// ============================================================================
+//  MADDE 2 - Ozellikler: renk histogrami, LBP, HOG
+// ============================================================================
+static void l1_normalize(Ozellik& v)
+{
+    double s = 0;
+    for (float x : v) s += x;
+    if (s > 0) for (float& x : v) x = static_cast<float>(x / s);
+}
+static void l2_normalize(Ozellik& v)
+{
+    double s = 0;
+    for (float x : v) s += static_cast<double>(x) * x;
+    s = std::sqrt(s);
+    if (s > 1e-12) for (float& x : v) x = static_cast<float>(x / s);
+}
+
+// HSV 3 boyutlu renk histogrami: H:8, S:4, V:4 = 128 bin
+static Ozellik renk_histogrami(const Mat& roiBGR, int hB = 8, int sB = 4, int vB = 4)
+{
+    Mat hsv;
+    cvtColor(roiBGR, hsv, COLOR_BGR2HSV);
+    Ozellik h(static_cast<size_t>(hB) * sB * vB, 0.f);
+    for (int y = 0; y < hsv.rows; ++y)
+        for (int x = 0; x < hsv.cols; ++x) {
+            const Vec3b& p = hsv.at<Vec3b>(y, x);
+            int hi = std::min(hB - 1, p[0] * hB / 180);
+            int si = std::min(sB - 1, p[1] * sB / 256);
+            int vi = std::min(vB - 1, p[2] * vB / 256);
+            h[static_cast<size_t>((hi * sB + si) * vB + vi)] += 1.f;
+        }
+    l1_normalize(h);
+    return h;
+}
+
+// Uniform LBP (3x3, 8 komsu): 58 uniform desen + 1 "diger" = 59 bin
+static const std::vector<int>& uniform_tablo()
+{
+    static std::vector<int> t;
+    if (t.empty()) {
+        t.assign(256, 58);
+        int idx = 0;
+        for (int c = 0; c < 256; ++c) {
+            int gecis = 0;
+            for (int i = 0; i < 8; ++i) if (((c >> i) & 1) != ((c >> ((i + 1) % 8)) & 1)) ++gecis;
+            if (gecis <= 2) t[static_cast<size_t>(c)] = idx++;
+        }
+    }
+    return t;
+}
+static Ozellik lbp_histogrami(const Mat& roiBGR)
+{
+    Mat gri; cvtColor(roiBGR, gri, COLOR_BGR2GRAY);
+    const std::vector<int>& tablo = uniform_tablo();
+    const int dy[8] = { -1, -1, -1, 0, 1, 1, 1, 0 };
+    const int dx[8] = { -1, 0, 1, 1, 1, 0, -1, -1 };
+    Ozellik h(59, 0.f);
+    for (int y = 1; y < gri.rows - 1; ++y)
+        for (int x = 1; x < gri.cols - 1; ++x) {
+            uchar m = gri.at<uchar>(y, x);
+            int kod = 0;
+            for (int i = 0; i < 8; ++i)
+                if (gri.at<uchar>(y + dy[i], x + dx[i]) >= m) kod |= (1 << i);
+            h[static_cast<size_t>(tablo[static_cast<size_t>(kod)])] += 1.f;
+        }
+    l1_normalize(h);
+    return h;
+}
+
+// HOG: 64x64'e kucult, 8x8 hucre, 9 yonelim kutusu, 2x2 hucrelik bloklar, L2-Hys -> 7*7*36 = 1764 boyut
+static Ozellik hog_ozniteligi(const Mat& roiBGR)
+{
+    const int N = 64, HUCRE = 8, KUTU = 9, NH = N / HUCRE;
+    Mat gri, kucuk, f;
+    cvtColor(roiBGR, gri, COLOR_BGR2GRAY);
+    resize(gri, kucuk, Size(N, N), 0, 0, (gri.cols > N) ? INTER_AREA : INTER_LINEAR);
+    kucuk.convertTo(f, CV_32F, 1.0 / 255.0);
+    Mat gx, gy;
+    Sobel(f, gx, CV_32F, 1, 0, 1, 1, 0, BORDER_REPLICATE);
+    Sobel(f, gy, CV_32F, 0, 1, 1, 1, 0, BORDER_REPLICATE);
+    std::vector<float> hucre(static_cast<size_t>(NH * NH * KUTU), 0.f);
+    for (int y = 0; y < N; ++y)
+        for (int x = 0; x < N; ++x) {
+            float dx = gx.at<float>(y, x), dy = gy.at<float>(y, x);
+            float mag = std::sqrt(dx * dx + dy * dy);
+            float aci = std::atan2(dy, dx) * 180.0f / static_cast<float>(CV_PI);
+            if (aci < 0) aci += 180.0f;
+            if (aci >= 180.0f) aci -= 180.0f;
+            float pos = aci / 20.0f - 0.5f;
+            int b0 = static_cast<int>(std::floor(pos));
+            float w1 = pos - static_cast<float>(b0);
+            int b1 = (b0 + 1 + KUTU) % KUTU;
+            b0 = (b0 + KUTU) % KUTU;
+            size_t o = static_cast<size_t>(((y / HUCRE) * NH + (x / HUCRE)) * KUTU);
+            hucre[o + static_cast<size_t>(b0)] += mag * (1.0f - w1);
+            hucre[o + static_cast<size_t>(b1)] += mag * w1;
+        }
+    Ozellik hog;
+    for (int by = 0; by < NH - 1; ++by)
+        for (int bx = 0; bx < NH - 1; ++bx) {
+            std::vector<float> blok;
+            for (int cy = 0; cy < 2; ++cy)
+                for (int cx = 0; cx < 2; ++cx) {
+                    size_t o = static_cast<size_t>(((by + cy) * NH + (bx + cx)) * KUTU);
+                    blok.insert(blok.end(), hucre.begin() + static_cast<long>(o), hucre.begin() + static_cast<long>(o) + KUTU);
+                }
+            for (int pas = 0; pas < 2; ++pas) {              // L2-Hys
+                double s = 1e-6;
+                for (float v : blok) s += static_cast<double>(v) * v;
+                float n = static_cast<float>(std::sqrt(s));
+                for (float& v : blok) { v /= n; if (pas == 0) v = std::min(v, 0.2f); }
+            }
+            hog.insert(hog.end(), blok.begin(), blok.end());
+        }
+    return hog;
+}
+
+
+// ============================================================================
+//  MADDE 2 - Ozellik matrisi (CV_32F) ve etiket vektoru (CV_32S)
+// ============================================================================
+static const int D_RENK = 128, D_LBP = 59, D_HOG = 1764, D_TOPLAM = D_RENK + D_LBP + D_HOG;
+// Bir resim -> 128x128 ROI -> [renk | LBP | HOG]; her grup ayri ayri birim L2 normuna getirilir
+// (boylece HOG'un 1764 boyutu digerlerini ezmez; histogramlar once L1 normalize edilmistir)
+static Ozellik resim_ozellikleri(const Mat& bgr)
+{
+    Mat roi;
+    resize(bgr, roi, Size(ROI_BOYUT, ROI_BOYUT), 0, 0, INTER_AREA);
+    Ozellik r = renk_histogrami(roi), l = lbp_histogrami(roi), h = hog_ozniteligi(roi);
+    l2_normalize(r); l2_normalize(l); l2_normalize(h);
+    Ozellik hepsi;
+    hepsi.reserve(static_cast<size_t>(D_TOPLAM));
+    hepsi.insert(hepsi.end(), r.begin(), r.end());
+    hepsi.insert(hepsi.end(), l.begin(), l.end());
+    hepsi.insert(hepsi.end(), h.begin(), h.end());
+    return hepsi;
+}
+
+struct Veri { Mat X; Mat y; std::vector<std::string> yollar; };
+static Veri matris_olustur(const std::vector<Ornek>& ornekler)
+{
+    Veri v;
+    v.X.create(static_cast<int>(ornekler.size()), D_TOPLAM, CV_32F);
+    v.y.create(static_cast<int>(ornekler.size()), 1, CV_32S);
+    for (size_t i = 0; i < ornekler.size(); ++i) {
+        Mat im = imread(ornekler[i].yol, IMREAD_COLOR);
+        if (im.empty()) throw std::runtime_error("Resim okunamadi: " + ornekler[i].yol);
+        Ozellik f = resim_ozellikleri(im);
+        if (static_cast<int>(f.size()) != D_TOPLAM) throw std::runtime_error("Beklenmeyen oznitelik boyutu");
+        std::copy(f.begin(), f.end(), v.X.ptr<float>(static_cast<int>(i)));
+        v.y.at<int>(static_cast<int>(i), 0) = ornekler[i].etiket;
+        v.yollar.push_back(ornekler[i].yol);
+    }
+    return v;
+}
+
+
+// Matris kontrolleri: tip, boyut, NaN/Inf, grup normlari
+static void matrisi_dogrula(const std::string& ad, const Veri& v)
+{
+    std::cout << ad << ": X " << v.X.rows << "x" << v.X.cols << " tip " << (v.X.type() == CV_32F ? "CV_32F" : "BASKA")
+        << ", y " << v.y.rows << "x" << v.y.cols << " tip " << (v.y.type() == CV_32S ? "CV_32S" : "BASKA") << "\n";
+    bool gecerli = true;
+    double enKucukNorm = 1e9, enBuyukNorm = 0;
+    for (int i = 0; i < v.X.rows; ++i) {
+        const float* p = v.X.ptr<float>(i);
+        for (int j = 0; j < v.X.cols; ++j) if (!std::isfinite(p[j])) gecerli = false;
+        const int bas[3] = { 0, D_RENK, D_RENK + D_LBP }, son[3] = { D_RENK, D_RENK + D_LBP, D_TOPLAM };
+        for (int g = 0; g < 3; ++g) {
+            double s = 0;
+            for (int j = bas[g]; j < son[g]; ++j) s += static_cast<double>(p[j]) * p[j];
+            s = std::sqrt(s);
+            enKucukNorm = std::min(enKucukNorm, s); enBuyukNorm = std::max(enBuyukNorm, s);
+        }
+    }
+    std::cout << "  NaN/Inf yok: " << (gecerli ? "evet" : "HAYIR")
+        << " | grup L2 normu en kucuk/en buyuk: " << std::fixed << std::setprecision(4) << enKucukNorm << " / " << enBuyukNorm << "\n";
+    std::cout << "  Sinif basina ornek sayisi: ";
+    for (int c = 0; c < SINIF_SAYISI; ++c) {
+        int n = 0;
+        for (int i = 0; i < v.y.rows; ++i) if (v.y.at<int>(i, 0) == c) ++n;
+        std::cout << SINIFLAR[c] << "=" << n << (c + 1 < SINIF_SAYISI ? ", " : "\n");
     }
 }
 
@@ -169,6 +363,19 @@ int main()
         Bolunme bol = veriyi_ayir(kok);
         bolunmeyi_dogrula(bol);
         std::cout << "\nBolunme dosyasi: bolunme.csv (test resimleri egitimde ve model secimde kullanilmaz)\n";
+
+        baslik("ADIM 2: Ozellik cikarimi (128x128 ROI: renk HSV 128 + LBP 59 + HOG 1764)");
+        auto t0 = std::chrono::steady_clock::now();
+        Veri tr = matris_olustur(bol.egitim);
+        Veri te = matris_olustur(bol.test);
+        std::cout << "Ozellik cikarma suresi: " << std::fixed << std::setprecision(1)
+            << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " sn\n";
+        matrisi_dogrula("Egitim", tr);
+        matrisi_dogrula("Test  ", te);
+        std::cout << "Sutun duzeni: [0," << D_RENK << ") renk, [" << D_RENK << "," << D_RENK + D_LBP << ") LBP, ["
+            << D_RENK + D_LBP << "," << D_TOPLAM << ") HOG; her grup birim L2 normlu\n";
+        std::cout << "Ilk egitim resminin ozellik vektoru (ilk 8 deger): ";
+        for (int j = 0; j < 8; ++j) std::cout << std::setprecision(4) << tr.X.at<float>(0, j) << (j < 7 ? " " : "\n");
     }
     catch (const std::exception& e) {
         std::cerr << "HATA: " << e.what() << "\n";
